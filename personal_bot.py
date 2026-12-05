@@ -575,7 +575,10 @@ def build_demo_user_portal_url(host_url, bot_token, sender_chat_id):
         return ""
     bot_ref = generate_demo_bot_ref(bot_token)
     sig = generate_demo_user_token(bot_token, sender_chat_id)
-    return f"{clean_host}/client/demo/{bot_ref}/{sender_chat_id}/{sig}"def send_to_chat_id(bot_token, target_chat_id, text):
+    return f"{clean_host}/client/demo/{bot_ref}/{sender_chat_id}/{sig}" 
+
+
+def send_to_chat_id(bot_token, target_chat_id, text):
     if not bot_token or not target_chat_id:
         return False
     try:
