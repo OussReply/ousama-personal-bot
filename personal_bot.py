@@ -24,6 +24,33 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# ---------------------------------------------------------------
+# [أمان] إخفاء التوكنات ومفاتيح API من أي سطر في اللوج
+# ---------------------------------------------------------------
+_TELEGRAM_TOKEN_RE = re.compile(r"\d{6,12}:[A-Za-z0-9_-]{30,}")
+_ANTHROPIC_KEY_RE = re.compile(r"sk-ant-[A-Za-z0-9_\-]+")
+
+
+def mask_secrets(value):
+    text = str(value)
+    text = _TELEGRAM_TOKEN_RE.sub("[TOKEN]", text)
+    text = _ANTHROPIC_KEY_RE.sub("[API_KEY]", text)
+    return text
+
+
+class SecretMaskFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            record.msg = mask_secrets(record.getMessage())
+            record.args = ()
+        except Exception:
+            pass
+        return True
+
+
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(SecretMaskFilter())
+
 app = Flask(__name__)
 CORS(app)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
@@ -43,6 +70,9 @@ CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-haiku-4-5-20251001")
 META_VERIFY_TOKEN = os.environ.get("META_VERIFY_TOKEN", "ousama_verify_2026")
 META_APP_SECRET = os.environ.get("META_APP_SECRET", "").strip()
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").strip()
+
+# [أمان] مفتاح توقيع روابط المعاينة: ثابت بين إعادات التشغيل إن ضبطت FLASK_SECRET_KEY على Railway
+DEMO_SIGNING_KEY = str(os.environ.get("FLASK_SECRET_KEY") or ADMIN_SECRET or app.secret_key)
 
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -146,7 +176,9 @@ DEMO_LIMIT_MESSAGE = os.environ.get(
     "إذا كنت ترغب في تجربة إضافية أو بناء بوت متكامل ومخصص بالكامل لنشاطك التجاري، يسعدني جداً تواصلك المباشر عبر زر (📞 تواصل مع موظف) لنبدأ تجهيز نسختك الخاصة."
 )
 
-LEAD_EXTRACTION_RULES = """
+# [تعديل] هذه القواعد تُضاف فقط للبوتات التي لا يحتوي برومبتها على كتلة [LEAD_READY].
+# بوت الأحذية وبوت OmniBot Pro الجديدان فيهما الكتلة، فلا تُضاف إليهما ولا تتجاوز برومبتهما.
+DEFAULT_LEAD_RULES = """
 
 [تعليمات العمل واستخراج المتطلبات - إلزامية]:
 1. قدّم نفسك باحترافية ولباقة، واسأل العميل عما يريده لمشروعه.
@@ -227,6 +259,9 @@ def init_db():
         cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS notify_chat_id TEXT;")
         cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS auto_replies TEXT DEFAULT '{}';")
         cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS quick_buttons TEXT DEFAULT '[]';")
+        # [جديد] مفتاح عرض عشوائي لكل بوت يُستعمل في رابط المعاينة بدل التوكن
+        cur.execute("ALTER TABLE clients ADD COLUMN IF NOT EXISTS demo_key TEXT;")
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_demo_key ON clients (demo_key);")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS chat_history (
@@ -265,6 +300,14 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # [جديد] توليد demo_key للبوتات الموجودة التي لا تملك واحداً
+        cur.execute("SELECT bot_token FROM clients WHERE demo_key IS NULL")
+        for (existing_token,) in cur.fetchall():
+            cur.execute(
+                "UPDATE clients SET demo_key = %s WHERE bot_token = %s",
+                (secrets.token_urlsafe(24), existing_token)
+            )
 
         conn.commit()
         cur.close()
@@ -375,14 +418,61 @@ def get_client(bot_id):
         release_db_connection(conn)
 
 
-def has_lead_already_submitted(bot_token, sender_chat_id):
+def get_client_by_demo_key(demo_key):
+    if not demo_key:
+        return None
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("SELECT * FROM clients WHERE demo_key = %s", (str(demo_key).strip(),))
+        client = cur.fetchone()
+        cur.close()
+        return client
+    except Exception as e:
+        logger.error(f"Error fetching client by demo key: {e}")
+        return None
+    finally:
+        release_db_connection(conn)
+
+
+def ensure_demo_key(bot_token):
+    """يعيد مفتاح العرض العشوائي للبوت، وينشئه إن لم يكن موجوداً."""
+    conn = None
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+        cur.execute("SELECT demo_key FROM clients WHERE bot_token = %s", (str(bot_token),))
+        row = cur.fetchone()
+        if not row:
+            cur.close()
+            return None
+        if row[0]:
+            cur.close()
+            return row[0]
+        new_key = secrets.token_urlsafe(24)
+        cur.execute("UPDATE clients SET demo_key = %s WHERE bot_token = %s", (new_key, str(bot_token)))
+        conn.commit()
+        cur.close()
+        return new_key
+    except Exception as e:
+        if conn:
+            conn.rollback()
+        logger.error(f"Error ensuring demo key: {e}")
+        return None
+    finally:
+        release_db_connection(conn)
+
+
+def has_lead_already_submitted(bot_token, sender_chat_id, message_text):
+    """[تعديل] يمنع التكرار بنفس النص فقط، فيمكن للزبون نفسه تقديم طلب جديد مختلف."""
     conn = None
     try:
         conn = get_db_connection()
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
-            "SELECT COUNT(*) AS cnt FROM leads WHERE bot_token = %s AND sender_chat_id = %s AND message_text LIKE '📋 طلب صناعة بوت كامل:%'",
-            (str(bot_token), str(sender_chat_id))
+            "SELECT COUNT(*) AS cnt FROM leads WHERE bot_token = %s AND sender_chat_id = %s AND message_text = %s",
+            (str(bot_token), str(sender_chat_id), str(message_text))
         )
         row = cur.fetchone()
         cur.close()
@@ -523,16 +613,22 @@ def get_authorized_client_bot_token():
     return str(bt).strip() if bt else None
 
 
-def generate_demo_user_token(bot_token, sender_chat_id):
-    payload = f"{str(bot_token).strip()}:{str(sender_chat_id).strip()}".encode("utf-8")
-    secret = str(app.secret_key).encode("utf-8")
+# ---------------------------------------------------------------
+# [إصلاح أمني] رابط المعاينة: لا يحمل التوكن أبداً
+# الشكل الجديد: /client/demo/<demo_key>/<sender_chat_id>/<sig>
+# demo_key = مفتاح عشوائي مخزن في قاعدة البيانات (ليس توكن البوت)
+# sig = توقيع يربط الرابط بزبون واحد، ويُحسب بمفتاح سري من الخادم
+# ---------------------------------------------------------------
+def generate_demo_user_token(demo_key, sender_chat_id):
+    payload = f"{str(demo_key).strip()}:{str(sender_chat_id).strip()}".encode("utf-8")
+    secret = DEMO_SIGNING_KEY.encode("utf-8")
     return hmac.new(secret, payload, hashlib.sha256).hexdigest()[:24]
 
 
-def verify_demo_user_token(bot_token, sender_chat_id, provided_sig):
-    if not bot_token or not sender_chat_id or not provided_sig:
+def verify_demo_user_token(demo_key, sender_chat_id, provided_sig):
+    if not demo_key or not sender_chat_id or not provided_sig:
         return False
-    expected = generate_demo_user_token(bot_token, sender_chat_id)
+    expected = generate_demo_user_token(demo_key, sender_chat_id)
     return hmac.compare_digest(expected.encode("utf-8"), str(provided_sig).strip().encode("utf-8"))
 
 
@@ -540,8 +636,11 @@ def build_demo_user_portal_url(host_url, bot_token, sender_chat_id):
     clean_host = (host_url or "").rstrip("/").replace("http://", "https://")
     if not clean_host:
         return ""
-    sig = generate_demo_user_token(bot_token, sender_chat_id)
-    return f"{clean_host}/client/demo/{bot_token}/{sender_chat_id}/{sig}"
+    demo_key = ensure_demo_key(bot_token)
+    if not demo_key:
+        return ""
+    sig = generate_demo_user_token(demo_key, sender_chat_id)
+    return f"{clean_host}/client/demo/{demo_key}/{sender_chat_id}/{sig}"
 
 
 def send_to_chat_id(bot_token, target_chat_id, text):
@@ -552,7 +651,7 @@ def send_to_chat_id(bot_token, target_chat_id, text):
         bot.send_message(str(target_chat_id).strip(), str(text))
         return True
     except Exception as e:
-        logger.error(f"Error sending to chat_id ({target_chat_id}): {e}")
+        logger.error(f"Error sending to chat_id ({target_chat_id}): {mask_secrets(e)}")
         return False
 
 
@@ -625,6 +724,17 @@ def match_auto_reply(client_data, user_text):
     return None
 
 
+def clean_telegram_text(text):
+    """[جديد] يزيل رموز الماركداون (** و ## و ---) التي يمنعها البرومبت لكن يكتبها النموذج أحياناً."""
+    if not text:
+        return text
+    cleaned = text.replace("**", "")
+    cleaned = re.sub(r"^\s{0,3}#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"^\s*-{3,}\s*$", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
 def extract_and_notify_lead(client_data, platform, sender_id, sender_label, ai_reply_text):
     pattern = r"\[LEAD_READY\](.*?)\[/LEAD_READY\]"
     match = re.search(pattern, ai_reply_text, flags=re.DOTALL)
@@ -635,17 +745,19 @@ def extract_and_notify_lead(client_data, platform, sender_id, sender_label, ai_r
     clean_reply_for_user = re.sub(pattern, "", ai_reply_text, flags=re.DOTALL).strip()
     created = False
 
-    if extracted_data and not has_lead_already_submitted(client_data["bot_token"], sender_id):
-        formatted_report = f"📋 طلب صناعة بوت كامل:\n{extracted_data}"
-        handle_incoming_notification(
-            client_data,
-            platform,
-            sender_id,
-            sender_label,
-            formatted_report,
-            is_urgent=True
-        )
-        created = True
+    if extracted_data:
+        # [تعديل] عنوان عام بدل "طلب صناعة بوت"، لأنه يناسب بوتات المتاجر أيضاً
+        formatted_report = f"📋 طلب جديد:\n{extracted_data}"
+        if not has_lead_already_submitted(client_data["bot_token"], sender_id, formatted_report):
+            handle_incoming_notification(
+                client_data,
+                platform,
+                sender_id,
+                sender_label,
+                formatted_report,
+                is_urgent=True
+            )
+            created = True
 
     return clean_reply_for_user, created
 
@@ -673,17 +785,22 @@ def generate_ai_reply(client_data, chat_id, user_text, platform="telegram", send
     if not api_key:
         return "عذراً، الخدمة قيد التهيئة حالياً."
 
-    quota_note = (
-        "(معلومة للبوت: أنت في جلسة عرض توضيحي غير محدودة؛ أجب باحترافية ووضوح)."
-        if is_admin_user else
-        f"(معلومة للبوت: هذا عميل في النسخة التجريبية ولديه {remaining} رسائل متبقية؛ قدّم تجربة مفيدة ومختصرة واجمع كامل متطلبات مشروعه بهدوء ووضوح)."
-    )
+    # [تعديل] ملاحظة الحصة محايدة، ولا تأمر البوت بجمع "متطلبات مشروع" فتتجاوز برومبت المتجر
+    if is_admin_user:
+        quota_note = "(معلومة للبوت: هذه جلسة عرض غير محدودة. لا تذكر هذه المعلومة للعميل.)"
+    else:
+        quota_note = (
+            f"(معلومة للبوت: هذه نسخة تجريبية ولدى العميل {remaining} رسائل متبقية. "
+            f"كن مفيداً ومختصراً، ولا تذكر هذه المعلومة للعميل.)"
+        )
 
-    full_system_prompt = (
-        f"{client_data['system_prompt']}\n"
-        f"{LEAD_EXTRACTION_RULES}\n"
-        f"{quota_note}"
-    )
+    system_prompt_text = client_data["system_prompt"]
+    prompt_parts = [system_prompt_text]
+    # [تعديل] القواعد الافتراضية تُضاف فقط إن لم يكن في البرومبت كتلة [LEAD_READY] خاصة به
+    if "[LEAD_READY]" not in system_prompt_text:
+        prompt_parts.append(DEFAULT_LEAD_RULES)
+    prompt_parts.append(quota_note)
+    full_system_prompt = "\n".join(prompt_parts)
 
     try:
         ai_client = anthropic.Anthropic(api_key=api_key)
@@ -693,7 +810,7 @@ def generate_ai_reply(client_data, chat_id, user_text, platform="telegram", send
             system=full_system_prompt,
             messages=history
         )
-        raw_reply = response.content[0].text
+        raw_reply = clean_telegram_text(response.content[0].text)
         clean_reply, lead_created = extract_and_notify_lead(client_data, platform, chat_id, sender_label, raw_reply)
 
         effective_base = (base_url or PUBLIC_BASE_URL).strip()
@@ -709,7 +826,7 @@ def generate_ai_reply(client_data, chat_id, user_text, platform="telegram", send
 
         return clean_reply
     except Exception as e:
-        logger.error(f"AI Error ({client_data['client_name']}): {e}")
+        logger.error(f"AI Error ({client_data['client_name']}): {mask_secrets(e)}")
         return "عذراً، حدث خطأ تقني مؤقت. يرجى المحاولة مرة أخرى."
 
 
@@ -721,650 +838,6 @@ def set_tg_webhook(bot_token, host_url):
         timeout=10
     )
     return res.json()
-
-
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>OmniBot SaaS — لوحة القيادة والطلبات</title>
-    <style>
-        :root { --bg: #0b1120; --card: #1e293b; --border: #334155; --primary: #0284c7; --accent: #38bdf8; }
-        body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: #f8fafc; margin: 0; padding: 18px; }
-        .container { max-width: 1200px; margin: auto; }
-        h1, h2, h3 { color: var(--accent); margin-top: 0; }
-        .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; background: var(--card); padding: 15px 20px; border-radius: 12px; border: 1px solid var(--border); }
-        .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-        .live-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; background: linear-gradient(90deg, #172554, #1e293b); border: 1px solid #38bdf8; padding: 14px 18px; border-radius: 12px; margin-bottom: 18px; }
-        .live-banner.has-unread { background: linear-gradient(90deg, #7c2d12, #1e293b); border-color: #fb923c; }
-        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px; }
-        .stat-box { background: var(--card); padding: 16px; border-radius: 12px; border-right: 4px solid var(--accent); border-top: 1px solid var(--border); }
-        .stat-num { font-size: 26px; font-weight: bold; color: #fff; }
-        .stat-label { font-size: 13px; color: #94a3b8; margin-top: 4px; }
-        .card { background: var(--card); padding: 20px; border-radius: 12px; margin-bottom: 22px; border: 1px solid var(--border); box-shadow: 0 4px 12px rgba(0,0,0,0.25); }
-        .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 15px; }
-        @media (max-width: 768px) { .grid-2 { grid-template-columns: 1fr; } }
-        label { display: block; margin-bottom: 6px; font-weight: 600; color: #cbd5e1; font-size: 14px; }
-        input, textarea, select { width: 100%; padding: 10px 12px; margin-bottom: 14px; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: #fff; box-sizing: border-box; font-family: inherit; }
-        input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); }
-        .btn { background: var(--primary); color: white; border: none; padding: 9px 14px; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 13px; text-decoration: none; display: inline-flex; align-items: center; gap: 5px; }
-        .btn:hover { opacity: 0.92; }
-        .btn-lg { padding: 12px 22px; font-size: 15px; }
-        .btn-success { background: #16a34a; }
-        .btn-danger { background: #dc2626; }
-        .btn-warn { background: #d97706; }
-        .btn-purple { background: #7c3aed; }
-        .btn-dark { background: #334155; }
-        .actions-cell { display: flex; flex-wrap: wrap; gap: 5px; }
-        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-        th, td { padding: 11px; text-align: right; border-bottom: 1px solid var(--border); vertical-align: middle; font-size: 13px; }
-        th { color: #94a3b8; background: #0f172a; }
-        tr.unread-row { background: rgba(251, 146, 60, 0.14); }
-        .badge { padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: bold; }
-        .active { background: #14532d; color: #4ade80; }
-        .inactive { background: #7f1d1d; color: #f87171; }
-        .unread-badge { background: #ea580c; color: #fff; }
-        .read-badge { background: #334155; color: #cbd5e1; }
-        .plat-badge { background: #1e3a8a; color: #93c5fd; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: bold; }
-        .alert { background: #065f46; color: #a7f3d0; padding: 13px 16px; border-radius: 8px; margin-bottom: 18px; border: 1px solid #10b981; }
-        .hint { font-size: 12px; color: #94a3b8; margin-top: -10px; margin-bottom: 14px; }
-        .modal { display: none; position: fixed; z-index: 999; left: 0; top: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.75); }
-        .modal-content { background: var(--card); margin: 8% auto; padding: 22px; border: 1px solid var(--border); width: 90%; max-width: 660px; border-radius: 12px; }
-        pre { background: #0f172a; padding: 12px; border-radius: 8px; overflow-x: auto; direction: ltr; text-align: left; color: #38bdf8; font-size: 12px; }
-        .lead-text { white-space: pre-line; line-height: 1.6; }
-        .portal-link-box { background: #0f172a; border: 1px dashed #38bdf8; padding: 10px 12px; border-radius: 8px; direction: ltr; text-align: left; font-family: monospace; font-size: 12px; color: #7dd3fc; word-break: break-all; margin-bottom: 10px; }
-    </style>
-</head>
-<body>
-<div class="container">
-    <div class="top-bar">
-        <div>
-            <h1 style="margin:0; font-size: 21px;">🚀 OmniBot SaaS — لوحة القيادة والطلبات</h1>
-            <span style="font-size: 12px; color: #94a3b8;">حد الأسئلة التجريبية: {{ demo_limit }} رسائل للعملاء | غير محدود لحسابات الإدارة</span>
-        </div>
-        <div class="toolbar">
-            <form method="POST" action="/admin/test-alert" style="margin:0;">
-                <button type="submit" class="btn btn-purple">🔔 اختبار إشعار (أدمن + تيليجرام)</button>
-            </form>
-            <a href="/admin/export-leads" class="btn btn-success">📥 تصدير CSV</a>
-            <button type="button" class="btn btn-dark" onclick="resetForm()">🧹 تفريغ الحقول</button>
-            <a href="/admin/logout" class="btn btn-danger">🚪 خروج</a>
-        </div>
-    </div>
-
-    <div id="liveBanner" class="live-banner {% if unread_count > 0 %}has-unread{% endif %}">
-        <div>
-            <strong id="liveBannerTitle">
-                {% if unread_count > 0 %}
-                    🔔 تنبيه: لديك {{ unread_count }} طلب/إشعار جديد مكتمل البيانات!
-                {% else %}
-                    ✅ مركز الطلبات نشط — لن تصلك إلا البيانات الكاملة الجاهزة لصناعة البوت.
-                {% endif %}
-            </strong>
-            <div id="liveBannerSub" style="font-size:12px; color:#cbd5e1; margin-top:3px;">
-                يتم فحص الطلبات الجديدة تلقائياً كل 10 ثوانٍ.
-            </div>
-        </div>
-        <div class="toolbar">
-            <form method="POST" action="/admin/mark-read" style="margin:0;">
-                <button type="submit" class="btn btn-warn">✔️ تحديد الكل كمقروء</button>
-            </form>
-            <button type="button" class="btn" onclick="location.reload()">🔄 تحديث الآن</button>
-        </div>
-    </div>
-
-    {% if msg %}
-    <div class="alert">{{ msg }}</div>
-    {% endif %}
-
-    {% if client_portal_url %}
-    <div class="card" style="border-color:#38bdf8;">
-        <h3>🔑 رابط دخول واجهة الإشعارات الخاص بالعميل</h3>
-        <p style="font-size:13px; color:#cbd5e1;">أرسل هذا الرابط للعميل فقط؛ سيعرض له إشعارات بوته وحده دون أي صلاحيات إدارية:</p>
-        <div class="portal-link-box" id="generatedPortalUrl">{{ client_portal_url }}</div>
-        <button type="button" class="btn btn-success" onclick="copyText('generatedPortalUrl')">📋 نسخ رابط العميل</button>
-    </div>
-    {% endif %}
-
-    <div class="stats-grid">
-        <div class="stat-box">
-            <div class="stat-num" id="statUnread">{{ unread_count }}</div>
-            <div class="stat-label">🔔 طلبات جديدة غير مقروءة</div>
-        </div>
-        <div class="stat-box">
-            <div class="stat-num">{{ clients|length }}</div>
-            <div class="stat-label">🤖 إجمالي البوتات</div>
-        </div>
-        <div class="stat-box">
-            <div class="stat-num">{{ active_count }}</div>
-            <div class="stat-label">🟢 البوتات النشطة</div>
-        </div>
-        <div class="stat-box">
-            <div class="stat-num">{{ demo_limit }}</div>
-            <div class="stat-label">🛡️ الحد التجريبي لكل عميل</div>
-        </div>
-    </div>
-
-    <div class="card">
-        <h2>📋 طلبات صناعة البوتات المستخرجة ({{ leads|length }})</h2>
-        <div style="overflow-x:auto;">
-        <table>
-            <thead>
-                <tr>
-                    <th>الحالة</th>
-                    <th>المصدر</th>
-                    <th>القناة</th>
-                    <th>بيانات العميل</th>
-                    <th>المواصفات والمتطلبات المستخرجة</th>
-                    <th>التوقيت</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for l in leads[:40] %}
-                <tr class="{% if not l.is_read %}unread-row{% endif %}">
-                    <td>
-                        {% if not l.is_read %}
-                        <span class="badge unread-badge">🆕 جديد</span>
-                        {% else %}
-                        <span class="badge read-badge">مقروء</span>
-                        {% endif %}
-                    </td>
-                    <td><strong>{{ l.client_name }}</strong></td>
-                    <td><span class="plat-badge">{{ (l.platform or 'telegram')|upper }}</span></td>
-                    <td style="font-size:12px;">{{ l.sender_label or 'عميل' }}<br><code>{{ l.sender_chat_id }}</code></td>
-                    <td class="lead-text">{{ l.message_text }}</td>
-                    <td style="font-size:12px; color:#94a3b8;">{{ l.created_at }}</td>
-                </tr>
-                {% endfor %}
-                {% if leads|length == 0 %}
-                <tr><td colspan="6" style="text-align:center; color:#94a3b8;">لا توجد طلبات مكتملة مستخرجة بعد.</td></tr>
-                {% endif %}
-            </tbody>
-        </table>
-        </div>
-    </div>
-
-    <div class="card">
-        <h2>➕ إضافة أو تعديل بوت عميل</h2>
-        <form method="POST" action="/admin" id="botForm">
-            <div class="grid-2">
-                <div>
-                    <label>المنصة / القناة:</label>
-                    <select id="platform" name="platform" onchange="updateLabels()">
-                        <option value="telegram">تيليجرام (Telegram Bot)</option>
-                        <option value="whatsapp">واتساب الرسمي (WhatsApp Cloud API)</option>
-                        <option value="instagram">إنستجرام (Instagram Messaging API)</option>
-                        <option value="web">موقع إلكتروني (Web Chat Widget)</option>
-                    </select>
-                </div>
-                <div>
-                    <label>اسم البوت أو المشروع:</label>
-                    <input type="text" id="name" name="name" placeholder="مثال: OmniBot التجريبي" required>
-                </div>
-            </div>
-
-            <div class="grid-2">
-                <div>
-                    <label id="token_label">توكن البوت (Bot Token):</label>
-                    <input type="text" id="token" name="token" placeholder="123456789:ABCdef..." required>
-                    <div id="token_hint" class="hint">تيليجرام: Bot Token | واتساب: Phone Number ID | إنستجرام: IG Account ID | ويب: معرف بالإنجليزية</div>
-                </div>
-                <div>
-                    <label>معرف استقبال التنبيهات (Notify Chat ID - اختياري):</label>
-                    <input type="text" id="notify_chat_id" name="notify_chat_id" placeholder="اتركه فارغاً لاستخدام ADMIN_CHAT_ID">
-                    <div class="hint">رقم Chat ID الخاص بك أو الخاص بالعميل لإرسال التنبيهات إليه عبر تيليجرام.</div>
-                </div>
-            </div>
-
-            <div id="extra_token_div" style="display:none;">
-                <label>مفتاح الوصول الدائم (Meta Permanent Access Token):</label>
-                <input type="text" id="extra_token" name="extra_token" placeholder="EAABsbCS1iHgBO...">
-            </div>
-
-            <div class="grid-2">
-                <div>
-                    <label>رسالة الترحيب (/start - اختياري):</label>
-                    <input type="text" id="welcome_message" name="welcome_message" placeholder="مرحباً بك! أنا مساعدك الذكي لبناء بوت احترافي لمشروعك. أخبرني ماذا تريد؟">
-                </div>
-                <div>
-                    <label>أزرار تيليجرام السريعة (JSON Array - اختياري):</label>
-                    <input type="text" id="quick_buttons" name="quick_buttons" value='["🤖 أريد بوت لمتجري", "🏢 أريد بوت لشركتي"]'>
-                </div>
-            </div>
-
-            <label>شخصية وتعليمات البوت (System Prompt):</label>
-            <textarea id="prompt" name="prompt" rows="4" placeholder="أنت مستشار ذكي لخدمة العملاء وبناء البوتات الذكية. قدّم نفسك باختصار واسأل العميل عن مشروعه والمتطلبات التي يريدها في البوت..." required></textarea>
-
-            <div class="grid-2">
-                <div>
-                    <label>ردود تلقائية بالكلمات المفتاحية (JSON - اختياري):</label>
-                    <textarea id="auto_replies" name="auto_replies" rows="2">{}</textarea>
-                </div>
-                <div>
-                    <label>مفتاح Anthropic API خاص بالعميل (اختياري):</label>
-                    <input type="text" id="api_key" name="api_key" placeholder="sk-ant-...">
-                </div>
-            </div>
-
-            <button type="submit" class="btn btn-lg">💾 حفظ وتفعيل البوت</button>
-        </form>
-    </div>
-
-    <div class="card">
-        <h2>📋 البوتات المسجلة ({{ clients|length }})</h2>
-        <div style="overflow-x:auto;">
-        <table>
-            <thead>
-                <tr>
-                    <th>المشروع</th>
-                    <th>القناة</th>
-                    <th>المعرف / التوكن</th>
-                    <th>بوابة العميل</th>
-                    <th>الحالة</th>
-                    <th>أزرار التحكم</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for c in clients %}
-                {% set p_tok = portal_tokens_map.get(c.bot_token) %}
-                <tr>
-                    <td><strong>{{ c.client_name }}</strong></td>
-                    <td><span class="plat-badge">{{ (c.platform or 'telegram')|upper }}</span></td>
-                    <td style="font-family: monospace; font-size: 12px;">{{ c.bot_token[:16] }}...</td>
-                    <td>
-                        {% if p_tok %}
-                        <span class="badge active">مفعّلة</span>
-                        {% else %}
-                        <span class="badge read-badge">غير مُصدرة</span>
-                        {% endif %}
-                    </td>
-                    <td>
-                        {% if c.is_active %}
-                        <span class="badge active">🟢 نشط</span>
-                        {% else %}
-                        <span class="badge inactive">🔴 متوقف</span>
-                        {% endif %}
-                    </td>
-                    <td>
-                        <div class="actions-cell">
-                            <form method="POST" action="/admin/issue-client-portal" style="margin:0;">
-                                <input type="hidden" name="token" value="{{ c.bot_token }}">
-                                <button type="submit" class="btn btn-purple">🔑 رابط العميل</button>
-                            </form>
-
-                            <button type="button" class="btn btn-warn"
-                                data-name="{{ c.client_name|e }}"
-                                data-token="{{ c.bot_token|e }}"
-                                data-platform="{{ (c.platform or 'telegram')|e }}"
-                                data-extra="{{ (c.extra_token or '')|e }}"
-                                data-notify="{{ (c.notify_chat_id or '')|e }}"
-                                data-welcome="{{ (c.welcome_message or '')|e }}"
-                                data-buttons="{{ (c.quick_buttons or '[]')|e }}"
-                                data-prompt="{{ c.system_prompt|e }}"
-                                data-auto="{{ (c.auto_replies or '{}')|e }}"
-                                data-key="{{ (c.anthropic_key or '')|e }}"
-                                onclick="fillFormFromBtn(this)">✏️ تعديل</button>
-
-                            <form method="POST" action="/admin/toggle" style="margin:0;">
-                                <input type="hidden" name="token" value="{{ c.bot_token }}">
-                                <input type="hidden" name="active" value="{{ 'false' if c.is_active else 'true' }}">
-                                {% if c.is_active %}
-                                <button type="submit" class="btn btn-dark">⏸️ إيقاف</button>
-                                {% else %}
-                                <button type="submit" class="btn btn-success">▶️ تفعيل</button>
-                                {% endif %}
-                            </form>
-
-                            {% if (c.platform or 'telegram') == 'telegram' %}
-                            <form method="POST" action="/admin/rehook" style="margin:0;">
-                                <input type="hidden" name="token" value="{{ c.bot_token }}">
-                                <button type="submit" class="btn">🔗 ربط</button>
-                            </form>
-                            {% endif %}
-
-                            {% if c.platform == 'web' %}
-                            <button type="button" class="btn" onclick="showWebSnippet('{{ c.bot_token|e }}')">🌐 كود الموقع</button>
-                            {% endif %}
-
-                            <form method="POST" action="/admin/clear-chats" style="margin:0;" onsubmit="return confirm('تصفير جميع رسائل المحادثات لهذا البوت؟');">
-                                <input type="hidden" name="token" value="{{ c.bot_token }}">
-                                <button type="submit" class="btn btn-warn">🔄 تصفير المحادثات</button>
-                            </form>
-
-                            <form method="POST" action="/admin/clear-leads" style="margin:0;" onsubmit="return confirm('مسح جميع إشعارات هذا البوت فقط؟');">
-                                <input type="hidden" name="token" value="{{ c.bot_token }}">
-                                <button type="submit" class="btn btn-dark">🧹 مسح الإشعارات</button>
-                            </form>
-
-                            <form method="POST" action="/admin/delete" style="margin:0;" onsubmit="return confirm('حذف هذا البوت نهائياً؟');">
-                                <input type="hidden" name="token" value="{{ c.bot_token }}">
-                                <button type="submit" class="btn btn-danger">🗑️ حذف</button>
-                            </form>
-                        </div>
-                    </td>
-                </tr>
-                {% endfor %}
-            </tbody>
-        </table>
-        </div>
-    </div>
-</div>
-
-<div id="webModal" class="modal">
-    <div class="modal-content">
-        <h3>🌐 كود دمج البوت في موقع العميل</h3>
-        <p style="font-size:13px; color:#cbd5e1;">انسخ الكود التالي وضعه داخل صفحة موقع العميل قبل إغلاق <code>&lt;/body&gt;</code>:</p>
-        <pre id="webCodeBox"></pre>
-        <div class="toolbar">
-            <button type="button" class="btn btn-success" onclick="copyWebCode()">📋 نسخ الكود</button>
-            <button type="button" class="btn btn-dark" onclick="closeWebModal()">إغلاق</button>
-        </div>
-    </div>
-</div>
-
-<script>
-    let lastKnownUnread = {{ unread_count }};
-
-    function updateLabels() {
-        const plat = document.getElementById('platform').value;
-        const extraDiv = document.getElementById('extra_token_div');
-        const label = document.getElementById('token_label');
-        if (plat === 'whatsapp') {
-            extraDiv.style.display = 'block';
-            label.innerText = 'معرف رقم هاتف واتساب (Phone Number ID):';
-        } else if (plat === 'instagram') {
-            extraDiv.style.display = 'block';
-            label.innerText = 'معرف حساب إنستجرام (Instagram Account ID):';
-        } else if (plat === 'web') {
-            extraDiv.style.display = 'none';
-            label.innerText = 'معرف الموقع (Site ID بالإنجليزية):';
-        } else {
-            extraDiv.style.display = 'none';
-            label.innerText = 'توكن البوت (من BotFather):';
-        }
-    }
-
-    function fillFormFromBtn(btn) {
-        document.getElementById('name').value = btn.dataset.name || '';
-        document.getElementById('token').value = btn.dataset.token || '';
-        document.getElementById('platform').value = btn.dataset.platform || 'telegram';
-        document.getElementById('extra_token').value = btn.dataset.extra || '';
-        document.getElementById('notify_chat_id').value = btn.dataset.notify || '';
-        document.getElementById('welcome_message').value = btn.dataset.welcome || '';
-        document.getElementById('quick_buttons').value = btn.dataset.buttons || '[]';
-        document.getElementById('prompt').value = btn.dataset.prompt || '';
-        document.getElementById('auto_replies').value = btn.dataset.auto || '{}';
-        document.getElementById('api_key').value = btn.dataset.key || '';
-        updateLabels();
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-
-    function resetForm() {
-        document.getElementById('botForm').reset();
-        document.getElementById('auto_replies').value = '{}';
-        document.getElementById('quick_buttons').value = '["🤖 أريد بوت لمتجري", "🏢 أريد بوت لشركتي"]';
-        updateLabels();
-    }
-
-    function copyText(elementId) {
-        const el = document.getElementById(elementId);
-        if (!el) return;
-        navigator.clipboard.writeText(el.textContent.trim());
-        alert('تم النسخ بنجاح!');
-    }
-
-    function showWebSnippet(siteId) {
-        const baseUrl = window.location.origin;
-        const endScript = "</" + "script>";
-        const code = `<div id="omnibot-box" style="position:fixed;bottom:20px;left:20px;z-index:9999;background:#0f172a;color:#fff;padding:14px;border-radius:12px;border:1px solid #38bdf8;width:290px;font-family:sans-serif;">
-  <div style="font-weight:bold;margin-bottom:8px;">💬 المساعد الذكي</div>
-  <div id="omnibot-log" style="max-height:170px;overflow-y:auto;font-size:13px;margin-bottom:8px;"></div>
-  <input id="omnibot-inp" placeholder="اكتب رسالتك..." style="width:100%;padding:7px;border-radius:6px;border:none;margin-bottom:6px;box-sizing:border-box;">
-  <button onclick="sendOmniMsg()" style="width:100%;padding:7px;background:#0284c7;color:#fff;border:none;border-radius:6px;cursor:pointer;">إرسال</button>
-</div>
-<script>
-const sid = "web_" + Math.random().toString(36).slice(2, 9);
-async function sendOmniMsg() {
-  const inp = document.getElementById("omnibot-inp");
-  const log = document.getElementById("omnibot-log");
-  const txt = inp.value.trim();
-  if (!txt) return;
-  log.innerHTML += "<div><b>أنت:</b> " + txt + "</div>";
-  inp.value = "";
-  const r = await fetch("${baseUrl}/api/webchat/${siteId}", {
-    method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({message: txt, session_id: sid})
-  });
-  const d = await r.json();
-  log.innerHTML += "<div style='color:#38bdf8;'><b>البوت:</b> " + (d.reply || "") + "</div>";
-  log.scrollTop = log.scrollHeight;
-}
-${endScript}`;
-        document.getElementById('webCodeBox').textContent = code;
-        document.getElementById('webModal').style.display = 'block';
-    }
-
-    function closeWebModal() {
-        document.getElementById('webModal').style.display = 'none';
-    }
-
-    function copyWebCode() {
-        const text = document.getElementById('webCodeBox').textContent;
-        navigator.clipboard.writeText(text);
-        alert('تم نسخ كود الموقع بنجاح!');
-    }
-
-    async function pollNotifications() {
-        try {
-            const res = await fetch('/admin/notifications-status');
-            if (!res.ok) return;
-            const data = await res.json();
-            const unread = Number(data.unread_count || 0);
-            document.getElementById('statUnread').textContent = unread;
-            const banner = document.getElementById('liveBanner');
-            const title = document.getElementById('liveBannerTitle');
-            const sub = document.getElementById('liveBannerSub');
-            if (unread > 0) {
-                banner.classList.add('has-unread');
-                title.textContent = `🔔 تنبيه: لديك ${unread} طلب/إشعار جديد مكتمل البيانات!`;
-                if (data.latest) {
-                    sub.textContent = `آخر طلب من (${data.latest.client_name}): ${data.latest.message_text.slice(0, 90)}...`;
-                }
-                if (unread > lastKnownUnread) {
-                    lastKnownUnread = unread;
-                }
-            } else {
-                banner.classList.remove('has-unread');
-                title.textContent = '✅ مركز الطلبات نشط — لن تصلك إلا البيانات الكاملة الجاهزة لصناعة البوت.';
-                sub.textContent = 'يتم فحص الطلبات الجديدة تلقائياً كل 10 ثوانٍ.';
-                lastKnownUnread = 0;
-            }
-        } catch (e) {}
-    }
-
-    setInterval(pollNotifications, 10000);
-</script>
-</body>
-</html>"""
-CLIENT_PORTAL_HTML = """<!DOCTYPE html>
-<html lang="ar" dir="rtl">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>إشعارات الزبائن — {{ client_name }}</title>
-    <style>
-        :root { --bg: #0b1120; --card: #1e293b; --border: #334155; --primary: #0284c7; --accent: #38bdf8; }
-        body { font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: #f8fafc; margin: 0; padding: 18px; }
-        .container { max-width: 1100px; margin: auto; }
-        h1, h2 { color: var(--accent); margin-top: 0; }
-        .top-bar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; background: var(--card); padding: 16px 20px; border-radius: 12px; border: 1px solid var(--border); }
-        .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-        .live-banner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; background: linear-gradient(90deg, #172554, #1e293b); border: 1px solid #38bdf8; padding: 14px 18px; border-radius: 12px; margin-bottom: 18px; }
-        .live-banner.has-unread { background: linear-gradient(90deg, #7c2d12, #1e293b); border-color: #fb923c; }
-        .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; margin-bottom: 20px; }
-        .stat-box { background: var(--card); padding: 16px; border-radius: 12px; border-right: 4px solid var(--accent); border-top: 1px solid var(--border); }
-        .stat-num { font-size: 24px; font-weight: bold; color: #fff; }
-        .stat-label { font-size: 13px; color: #94a3b8; margin-top: 4px; }
-        .card { background: var(--card); padding: 20px; border-radius: 12px; margin-bottom: 22px; border: 1px solid var(--border); }
-        .btn { background: var(--primary); color: white; border: none; padding: 9px 14px; border-radius: 8px; cursor: pointer; font-weight: bold; font-size: 13px; text-decoration: none; display: inline-flex; align-items: center; gap: 5px; }
-        .btn-success { background: #16a34a; }
-        .btn-warn { background: #d97706; }
-        .btn-danger { background: #dc2626; }
-        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
-        th, td { padding: 11px; text-align: right; border-bottom: 1px solid var(--border); vertical-align: middle; font-size: 13px; }
-        th { color: #94a3b8; background: #0f172a; }
-        tr.unread-row { background: rgba(251, 146, 60, 0.14); }
-        .badge { padding: 4px 8px; border-radius: 6px; font-size: 11px; font-weight: bold; }
-        .active { background: #14532d; color: #4ade80; }
-        .inactive { background: #7f1d1d; color: #f87171; }
-        .unread-badge { background: #ea580c; color: #fff; }
-        .read-badge { background: #334155; color: #cbd5e1; }
-        .plat-badge { background: #1e3a8a; color: #93c5fd; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: bold; }
-        .sample-badge { background: #312e81; color: #c4b5fd; padding: 3px 8px; border-radius: 6px; font-size: 11px; font-weight: bold; }
-        .alert { background: #065f46; color: #a7f3d0; padding: 12px 15px; border-radius: 8px; margin-bottom: 16px; border: 1px solid #10b981; }
-        .lead-text { white-space: pre-line; line-height: 1.6; }
-    </style>
-</head>
-<body>
-<div class="container">
-    <div class="top-bar">
-        <div>
-            <h1 style="margin:0; font-size: 20px;">📬 إشعارات الزبائن — {{ client_name }}</h1>
-            <span style="font-size: 12px; color: #94a3b8;">واجهة متابعة مخصصة لبوتك فقط — القناة: {{ (platform or 'telegram')|upper }}</span>
-        </div>
-        {% if show_full_controls is not defined or show_full_controls %}
-        <div class="toolbar">
-            <a href="/client/export-leads" class="btn btn-success">📥 تصدير CSV</a>
-            <a href="/client/logout" class="btn btn-danger">🚪 خروج</a>
-        </div>
-        {% endif %}
-    </div>
-
-    <div id="clientLiveBanner" class="live-banner {% if unread_count > 0 %}has-unread{% endif %}">
-        <div>
-            <strong id="clientBannerTitle">
-                {% if unread_count > 0 %}
-                    🔔 لديك {{ unread_count }} إشعار/طلب جديد من زبائنك!
-                {% else %}
-                    ✅ لا توجد إشعارات جديدة غير مقروءة حالياً.
-                {% endif %}
-            </strong>
-            <div id="clientBannerSub" style="font-size:12px; color:#cbd5e1; margin-top:3px;">
-                {% if show_full_controls is not defined or show_full_controls %}
-                    يتم التحديث تلقائياً كل 10 ثوانٍ.
-                {% else %}
-                    عرض معاينة للقراءة فقط: يوضح شكل الإشعارات والطلبات كما تصل لصاحب المشروع.
-                {% endif %}
-            </div>
-        </div>
-        {% if show_full_controls is not defined or show_full_controls %}
-        <div class="toolbar">
-            <form method="POST" action="/client/mark-read" style="margin:0;">
-                <button type="submit" class="btn btn-warn">✔️ تحديد الكل كمقروء</button>
-            </form>
-            <button type="button" class="btn" onclick="location.reload()">🔄 تحديث الآن</button>
-        </div>
-        {% endif %}
-    </div>
-
-    {% if msg %}
-    <div class="alert">{{ msg }}</div>
-    {% endif %}
-
-    <div class="stats-grid">
-        <div class="stat-box">
-            <div class="stat-num" id="clientStatUnread">{{ unread_count }}</div>
-            <div class="stat-label">🔔 إشعارات جديدة</div>
-        </div>
-        <div class="stat-box">
-            <div class="stat-num">{{ leads|length }}</div>
-            <div class="stat-label">📋 إجمالي الإشعارات المسجلة</div>
-        </div>
-        <div class="stat-box">
-            <div class="stat-num">
-                {% if is_active %}
-                <span class="badge active">🟢 البوت نشط</span>
-                {% else %}
-                <span class="badge inactive">🔴 البوت متوقف</span>
-                {% endif %}
-            </div>
-            <div class="stat-label">حالة تشغيل البوت</div>
-        </div>
-    </div>
-
-    <div class="card">
-        <h2>📋 سجل إشعارات وطلبات الزبائن</h2>
-        <div style="overflow-x:auto;">
-        <table>
-            <thead>
-                <tr>
-                    <th>الحالة</th>
-                    <th>القناة</th>
-                    <th>المرسل</th>
-                    <th>تفاصيل الإشعار / الطلب</th>
-                    <th>التوقيت</th>
-                </tr>
-            </thead>
-            <tbody>
-                {% for l in leads %}
-                <tr class="{% if not l.is_read %}unread-row{% endif %}">
-                    <td>
-                        {% if l.is_sample %}
-                        <span class="badge sample-badge">👁️ معاينة</span>
-                        {% elif not l.is_read %}
-                        <span class="badge unread-badge">🆕 جديد</span>
-                        {% else %}
-                        <span class="badge read-badge">مقروء</span>
-                        {% endif %}
-                    </td>
-                    <td><span class="plat-badge">{{ (l.platform or 'telegram')|upper }}</span></td>
-                    <td style="font-size:12px;">{{ l.sender_label or 'زبون' }}<br><code>{{ l.sender_chat_id }}</code></td>
-                    <td class="lead-text">{{ l.message_text }}</td>
-                    <td style="font-size:12px; color:#94a3b8;">{{ l.created_at }}</td>
-                </tr>
-                {% endfor %}
-                {% if leads|length == 0 %}
-                <tr><td colspan="5" style="text-align:center; color:#94a3b8;">لا توجد إشعارات مسجلة لبوتك حتى الآن.</td></tr>
-                {% endif %}
-            </tbody>
-        </table>
-        </div>
-    </div>
-</div>
-
-{% if show_full_controls is not defined or show_full_controls %}
-<script>
-    async function pollClientNotifications() {
-        try {
-            const res = await fetch('/client/notifications-status');
-            if (!res.ok) return;
-            const data = await res.json();
-            const unread = Number(data.unread_count || 0);
-            document.getElementById('clientStatUnread').textContent = unread;
-            const banner = document.getElementById('clientLiveBanner');
-            const title = document.getElementById('clientBannerTitle');
-            const sub = document.getElementById('clientBannerSub');
-            if (unread > 0) {
-                banner.classList.add('has-unread');
-                title.textContent = `🔔 لديك ${unread} إشعار/طلب جديد من زبائنك!`;
-                if (data.latest) {
-                    sub.textContent = `آخر إشعار: ${data.latest.message_text.slice(0, 95)}...`;
-                }
-            } else {
-                banner.classList.remove('has-unread');
-                title.textContent = '✅ لا توجد إشعارات جديدة غير مقروءة حالياً.';
-                sub.textContent = 'يتم التحديث تلقائياً كل 10 ثوانٍ.';
-            }
-        } catch (e) {}
-    }
-    setInterval(pollClientNotifications, 10000);
-</script>
-{% endif %}
-</body>
-</html>"""
-
 
 @app.route("/", methods=["GET"])
 def index():
@@ -1639,9 +1112,9 @@ def admin_dashboard():
                     INSERT INTO clients (
                         bot_token, client_name, system_prompt, welcome_message,
                         notify_chat_id, auto_replies, quick_buttons, anthropic_key,
-                        platform, extra_token, is_active
+                        platform, extra_token, is_active, demo_key
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s)
                     ON CONFLICT (bot_token) DO UPDATE SET
                         client_name = EXCLUDED.client_name,
                         system_prompt = EXCLUDED.system_prompt,
@@ -1655,7 +1128,8 @@ def admin_dashboard():
                         is_active = TRUE
                 """, (
                     token, name, prompt, welcome_message, notify_chat_id,
-                    auto_replies_json, quick_buttons_json, api_key, platform, extra_token
+                    auto_replies_json, quick_buttons_json, api_key, platform, extra_token,
+                    secrets.token_urlsafe(24)
                 ))
                 conn.commit()
                 cur.close()
@@ -1782,14 +1256,19 @@ def admin_delete():
     return redirect(url_for("admin_dashboard", msg="🗑️ تم حذف البوت وسجله بنجاح."))
 
 
-@app.route("/client/demo/<bot_token>/<sender_chat_id>/<sig>", methods=["GET"])
-def client_demo_user_dashboard(bot_token, sender_chat_id, sig):
-    if not verify_demo_user_token(bot_token, sender_chat_id, sig):
+# ---------------------------------------------------------------
+# [إصلاح أمني] مسار المعاينة التجريبية: يستعمل demo_key العشوائي بدل التوكن
+# ---------------------------------------------------------------
+@app.route("/client/demo/<demo_key>/<sender_chat_id>/<sig>", methods=["GET"])
+def client_demo_user_dashboard(demo_key, sender_chat_id, sig):
+    client_info = get_client_by_demo_key(demo_key)
+    if not client_info or not verify_demo_user_token(demo_key, sender_chat_id, sig):
         return "رابط المعاينة غير صالح أو منتهي.", 403
 
-    client_info = get_client(bot_token)
-    if not client_info or not client_info.get("is_active"):
+    if not client_info.get("is_active"):
         return "البوت التجريبي غير متاح حالياً.", 404
+
+    bot_token = str(client_info["bot_token"]).strip()
 
     conn = None
     leads = []
@@ -1799,7 +1278,7 @@ def client_demo_user_dashboard(bot_token, sender_chat_id, sig):
         cur = conn.cursor(cursor_factory=RealDictCursor)
         cur.execute(
             "SELECT * FROM leads WHERE bot_token = %s AND sender_chat_id = %s ORDER BY id DESC LIMIT 50",
-            (str(bot_token).strip(), str(sender_chat_id).strip())
+            (bot_token, str(sender_chat_id).strip())
         )
         raw_leads = cur.fetchall()
         cur.close()
@@ -1820,10 +1299,10 @@ def client_demo_user_dashboard(bot_token, sender_chat_id, sig):
             "sender_chat_id": "DEMO-PREVIEW",
             "message_text": (
                 "🔔 هكذا يصل الإشعار لصاحب المشروع عند اكتمال طلب أو استفسار زبون:\n"
-                "• الاسم / المشروع: متجر الأناقة\n"
-                "• وسيلة التواصل: واتساب / تيليجرام\n"
-                "• نوع النشاط: متجر إلكتروني\n"
-                "• المهام المطلوبة: الرد على الأسعار واستقبال الطلبات تلقائياً."
+                "• الاسم: محمد (مثال)\n"
+                "• الولاية: سطيف\n"
+                "• المنتج: حذاء رياضي، اللون أسود، المقاس 42\n"
+                "• الهاتف: 05XXXXXXXX"
             ),
             "created_at": "معاينة للقراءة فقط"
         }
@@ -2214,3 +1693,6 @@ def webchat_api(site_id):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
+
+
+
